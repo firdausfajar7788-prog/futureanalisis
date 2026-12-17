@@ -86,6 +86,8 @@ def generate_trade_plan(
     min_confidence: int = 3,
     min_rr: float = 1.5,
     max_sl_pct: float = 8.0,
+    resistance_levels: list | None = None,
+    fee_pct: float = 0.1,
 ) -> dict | None:
     """
     Return a BUY plan or None. Only closed candles should be passed in.
@@ -107,7 +109,8 @@ def generate_trade_plan(
     rsi_now = float(rsi.iloc[i]) if pd.notna(rsi.iloc[i]) else 50.0
     trend_up = bool(ema20.iloc[i] > ema50.iloc[i] and price > ema50.iloc[i])
 
-    htf_up = True
+    # Tanpa data 4H yang cukup, sinyal tidak diberikan
+    htf_up = False
     if htf_candles is not None and not htf_candles.empty:
         h = _normalize(htf_candles)
         if len(h) >= 55:
@@ -154,7 +157,7 @@ def generate_trade_plan(
     confidence += int(hist_up)
     confidence += int(vr >= 1.0)
     confidence += int(45 <= rsi_now <= 65)
-    confidence += int(htf_up)
+    confidence += int(price > float(ema200.iloc[i]))  # HTF sudah syarat wajib, tidak diberi poin
     confidence = min(5, confidence)
     if confidence < min_confidence:
         return None
@@ -174,13 +177,23 @@ def generate_trade_plan(
     if sl_pct > max_sl_pct:
         return None
 
-    tp1, tp2, tp3 = entry + 1.5*risk, entry + 2.5*risk, entry + 4.0*risk
-    rr = (tp2 - entry) / risk
+    # Target dibatasi resistance / likuiditas terdekat di atas entry
+    fee = max(0.0, float(fee_pct)) / 100
+    resistance = min((float(x) for x in (resistance_levels or []) if x > entry), default=None)
+    tp2 = entry + 2.5 * risk
+    if resistance is not None:
+        tp2 = min(tp2, resistance)
+    tp1 = entry + min(1.5 * risk, 0.6 * (tp2 - entry))
+    tp3 = max(entry + 4.0 * risk, tp2 + risk)
+    cost = entry * fee * 2
+    rr = (tp2 - entry - cost) / (risk + cost)  # bersih setelah fee
     if rr < min_rr:
         return None
 
-    max_loss = max(0.0, float(account_balance)) * max(0.0, float(risk_pct)) / 100
-    units = max_loss / risk if risk > 0 else 0.0
+    # Ukuran posisi spot: risiko dibatasi DAN nilai beli tidak melebihi modal
+    balance = max(0.0, float(account_balance))
+    units = min(balance * max(0.0, float(risk_pct)) / 100 / (risk + cost), balance / (entry * (1 + fee)))
+    max_loss = units * (risk + cost)
     candle_time = d["Time"].iloc[-1]
     if hasattr(candle_time, "to_pydatetime"):
         candle_time = candle_time.to_pydatetime()
@@ -261,8 +274,8 @@ def format_signal_telegram(plan: dict) -> str:
         f"🥇 TP1: <b>{plan['tp1']:.8g}</b>\n"
         f"🥈 TP2: <b>{plan['tp2']:.8g}</b>\n"
         f"🥉 TP3: <b>{plan['tp3']:.8g}</b>\n"
-        f"Risk:Reward to TP2: <b>1:{plan['rr']:.2f}</b>\n\n"
-        f"Risk sizing: {plan['risk_pct']:.2f}% · Est. position ${plan['position_usd']:.2f}\n"
+        f"Risk:Reward bersih ke TP2: <b>1:{plan['rr']:.2f}</b>\n\n"
+        f"Risk sizing: {plan['risk_pct']:.2f}% · Est. position ${plan['position_usd']:.2f} · Max loss ${plan['max_loss_usd']:.2f}\n"
         f"🧠 <b>Reasons</b>\n" + "\n".join("• " + e(x) for x in plan["reasons"][:5]) +
         "\n\n⚠️ Spot signal only. Not an automatic order. Confirm chart and liquidity before entry."
     )
