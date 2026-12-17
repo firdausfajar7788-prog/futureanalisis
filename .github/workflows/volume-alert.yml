@@ -37,3 +37,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PYTHONUNBUFFERED: "1"
+          ACCOUNT_BALANCE_USD: ${{ vars.ACCOUNT_BALANCE_USD || '1000' }}
+          RISK_PCT: ${{ vars.RISK_PCT || '1.0' }}
+          FEE_PCT: ${{ vars.FEE_PCT || '0.1' }}
