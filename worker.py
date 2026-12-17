@@ -169,13 +169,20 @@ def process_signals(a, data, sb, now):
         d4 = build_4h(d1)
         # Drop any incomplete 4H bar.
         d4 = closed_candles(d4, now, 4)
+        buy_zones, _ = a["detect_zones"](d1, 5, 0.3, 2)
         plan = generate_trade_plan(
             d1, symbol, timeframe="1h", htf_candles=d4,
             account_balance=balance, risk_pct=risk_pct,
             min_confidence=min_conf, min_rr=min_rr, max_sl_pct=max_sl_pct,
+            resistance_levels=[z["low"] for z in buy_zones],
+            fee_pct=float(os.getenv("FEE_PCT", "0.1")),
         )
         if plan is None:
             log.info("SIGNAL %s: no valid setup", symbol)
+            continue
+
+        if now - plan["candle_time"] > timedelta(hours=2, minutes=30):
+            log.warning("SIGNAL %s: data basi, dilewati", symbol)
             continue
 
         row = signal_to_row(plan)
@@ -200,6 +207,55 @@ def process_signals(a, data, sb, now):
                     log.exception("Rollback signal row gagal untuk %s", symbol)
             errors += 1
     return {"sent": sent, "errors": errors, "missing": missing, "duplicates": duplicates}
+
+
+def evaluate_signal(row, candles, fee, max_hours=72):
+    """Return (status, result_r) atau None bila masih berjalan / data tidak lengkap."""
+    start = pd.to_datetime(row["candle_time"])
+    if start.tzinfo is not None:
+        start = start.tz_convert("UTC").tz_localize(None)
+    if candles.empty or candles["Time"].iloc[0] > start + timedelta(hours=1):
+        return None
+    entry, sl, tp = float(row["entry"]), float(row["sl"]), float(row["tp2"])
+    net_r = lambda exit_: round((exit_ - entry - (entry + exit_) * fee) / (entry - sl), 4)
+    future = candles[candles["Time"] > start].head(max_hours)
+    for c in future.itertuples():
+        if c.Low <= sl:  # konservatif: SL didahulukan bila satu candle menyentuh keduanya
+            return "LOSS", net_r(min(sl, c.Open))
+        if c.High >= tp:
+            return "WIN", net_r(tp)
+    if len(future) >= max_hours:
+        return "TIMEOUT", net_r(float(future["Close"].iloc[-1]))
+    return None
+
+
+def track_signals(a, data, sb, now):
+    closed = errors = 0
+    fee = float(os.getenv("FEE_PCT", "0.1")) / 100
+    rows = (sb.table("signal_history").select("*").eq("status", "PENDING")
+            .eq("source", "github_actions").order("timestamp").execute().data or [])
+    for row in rows:
+        symbol = row["symbol"]
+        raw = data.get(symbol)
+        if raw is None:
+            raw = a["get_data"](symbol)
+        result = evaluate_signal(row, closed_candles(raw, now, 1), fee)
+        if result is None:
+            continue
+        status, r = result
+        res = (sb.table("signal_history")
+               .update({"status": status, "result_r": r, "closed_at": now.isoformat()})
+               .eq("id", row["id"]).execute())
+        if not res.data:
+            log.error("TRACK %s: update ditolak (cek policy RLS)", symbol)
+            errors += 1
+            continue
+        closed += 1
+        ok, err = a["send_telegram"](f"📒 <b>{a['esc'](symbol)}</b> {status}: {r:+.2f}R")
+        if not ok:
+            log.warning("TRACK Telegram %s: %s", symbol, err)
+    log.info("TRACK | aktif=%d ditutup=%d errors=%d", len(rows), closed, errors)
+    return errors
 
 
 def main():
@@ -231,6 +287,7 @@ def main():
 
     volume_stats = process_volume(a, data, params, now)
     signal_stats = process_signals(a, data, sb, now)
+    track_errors = track_signals(a, data, sb, now)
 
     log.info(
         "SELESAI | volume sent=%d dup=%d missing=%d errors=%d | "
@@ -239,7 +296,7 @@ def main():
         signal_stats["sent"], signal_stats["duplicates"], signal_stats["missing"], signal_stats["errors"],
     )
     # Missing data / no setup is a warning, not a workflow failure.
-    if volume_stats["errors"] or signal_stats["errors"]:
+    if volume_stats["errors"] or signal_stats["errors"] or track_errors:
         raise RuntimeError("Ada kegagalan operasional pada penyimpanan atau pengiriman alert. Periksa log di atas.")
 
 
