@@ -469,8 +469,6 @@ def detect_zones(df, length=5, margin=0.3, min_touches=2, show_swept=False):
 # =========================================================
 if "watchlist" not in st.session_state:
     st.session_state.watchlist = get_watchlist()
-if "alert_seen" not in st.session_state:
-    st.session_state.alert_seen = set()
 
 st.title("📊 Volume Monitor - Crypto")
 st.caption("Volume 1H dari candle yang sudah close · baseline median · arah pump/dump · zona likuiditas · Supabase + Telegram")
@@ -517,7 +515,6 @@ with st.sidebar:
     min_usd = st.number_input("Volume minimum candle (USD)", 0.0, 1e9, 50000.0, 10000.0,
                               help="Spike di bawah nilai ini diabaikan (hindari koin sepi).")
     move_thr = st.slider("Gerakan minimum pump/dump (%)", 0.1, 3.0, 0.5, 0.1)
-    cooldown = st.slider("Cooldown per coin (menit, 0 = nonaktif)", 0, 240, 0, 15)
 
     st.divider()
     st.subheader("🎯 Liquidity Zones")
@@ -529,7 +526,7 @@ with st.sidebar:
 
     st.divider()
     st.subheader("📱 Telegram")
-    send_tg = st.toggle("Kirim alert otomatis", value=True)
+    st.caption("Alert otomatis dikirim oleh worker (GitHub Actions), bukan oleh dashboard.")
     if telegram_configured():
         st.success("✅ Telegram terkonfigurasi")
         if st.button("🚀 Test Telegram", use_container_width=True):
@@ -583,48 +580,6 @@ m[2].metric("🟢 High (≥2x)", sum(1 for x in ratios if x >= 2))
 m[3].metric("🔴 Low (<0.5x)", sum(1 for x in ratios if x < 0.5))
 m[4].metric("📈 Median ratio", f"{float(np.median(ratios)):.2f}x")
 
-
-# =========================================================
-# ALERT (insert dulu -> kirim; dedupe atomik per candle)
-# =========================================================
-def process_alerts():
-    sent = 0
-    for sym, r in results.items():
-        if not r["eligible"]:
-            continue
-        key = (sym, r["candle_time"].isoformat())
-        if key in st.session_state.alert_seen:
-            continue
-        if cooldown > 0 and recent_alert_exists(sym, cooldown):
-            st.session_state.alert_seen.add(key)
-            continue
-        row = {
-            "timestamp": utcnow().isoformat(), "candle_time": r["candle_time"].isoformat(),
-            "symbol": sym, "direction": r["direction"], "ratio": nz(r["ratio"]),
-            "volume": nz(r["vol_usd"]), "avg_volume": nz(r["baseline"]), "price": nz(r["price"]),
-            "price_change": nz(r["change"]), "move_pct": nz(r["ret"]),
-            "buy_pressure": nz(r["taker"]), "threshold": float(thr),
-        }
-        status, aid = insert_alert(row)
-        if status == "dup":
-            st.session_state.alert_seen.add(key)
-            continue
-        st.session_state.alert_seen.add(key)
-        if send_tg and telegram_configured():
-            ok, err = send_telegram(format_alert(sym, r, P))
-            if ok:
-                sent += 1
-            else:
-                log.warning("telegram %s: %s", sym, err)
-                if status == "ok":          # batalkan agar dicoba lagi di refresh berikutnya
-                    delete_alert(aid)
-                st.session_state.alert_seen.discard(key)
-    return sent
-
-
-n_sent = process_alerts()
-if n_sent:
-    st.toast(f"📱 {n_sent} alert terkirim")
 
 # =========================================================
 # TABEL
@@ -746,6 +701,27 @@ else:
 # =========================================================
 # HISTORY
 # =========================================================
+with st.expander("🎯 Riwayat & Hasil Sinyal", expanded=True):
+    sb_ = get_supabase()
+    sig = []
+    if sb_ is not None:
+        try:
+            sig = (sb_.table("signal_history").select("*").eq("source", "github_actions")
+                   .order("timestamp", desc=True).limit(500).execute().data or [])
+        except Exception as e:
+            st.warning(f"Riwayat sinyal tidak bisa dibaca: {e}")
+    if sig:
+        dfs = pd.DataFrame(sig)
+        done = dfs[dfs["status"].isin(["WIN", "LOSS", "TIMEOUT"])]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Sinyal selesai", len(done))
+        c2.metric("Win rate", f"{(done['status'] == 'WIN').mean() * 100:.0f}%" if len(done) else "-")
+        c3.metric("Rata-rata R", f"{done['result_r'].astype(float).mean():+.2f}" if len(done) else "-")
+        cols_ = ["timestamp", "symbol", "setup_type", "entry", "sl", "tp1", "tp2", "status", "result_r"]
+        st.dataframe(dfs.reindex(columns=cols_), use_container_width=True, hide_index=True)
+    else:
+        st.info("Belum ada sinyal.")
+
 with st.expander("📜 Alert History"):
     hist = get_volume_alerts(100)
     if hist:
