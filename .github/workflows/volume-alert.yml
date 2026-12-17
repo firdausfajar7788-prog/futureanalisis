@@ -26,7 +26,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install streamlit pandas numpy requests yfinance supabase
+        run: pip install -r requirements.txt
 
       - name: Run volume scanner
         run: python worker.py
