@@ -1,9 +1,9 @@
-streamlit>=1.50
-streamlit-autorefresh
+streamlit
 pandas
 numpy
-plotly
 requests
 yfinance
-python-dotenv
 supabase
+plotly
+python-dotenv
+streamlit-autorefresh
