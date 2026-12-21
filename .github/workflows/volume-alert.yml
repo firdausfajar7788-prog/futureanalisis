@@ -1,16 +1,17 @@
 
-name: Volume alert
+name: Crypto Volume and Trading Signal
 
 on:
   schedule:
-    - cron: "7 * * * *"
+    - cron: "*/15 * * * *" # Setiap 15 menit UTC
+
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: volume-alert
+  group: crypto-worker
   cancel-in-progress: false
 
 jobs:
@@ -24,19 +25,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run volume scanner
+      - name: Run volume and trading scanner
         run: python worker.py
         env:
           APP_FILE: volume.py
+
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
           PYTHONUNBUFFERED: "1"
+
           ACCOUNT_BALANCE_USD: ${{ vars.ACCOUNT_BALANCE_USD || '1000' }}
           RISK_PCT: ${{ vars.RISK_PCT || '1.0' }}
           FEE_PCT: ${{ vars.FEE_PCT || '0.1' }}
