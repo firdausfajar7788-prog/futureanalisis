@@ -79,7 +79,9 @@ DEFAULT_CFG = dict(
     min_vol=0.5,       # RVOL minimum
     use_htf=True,      # filter tren TF lebih besar
     fee_pct=0.2,       # fee + slippage round-trip (%)
-    cooldown_min=30,   # cooldown alert per coin+setup (menit)
+    cooldown_min=30,   # cooldown alert per coin+TF+setup (menit)
+    fill_window=8,     # order batal jika belum terisi dalam N candle
+    max_hold=24,       # posisi ditutup (TIMEOUT) setelah N candle
 )
 TIMEFRAMES = ["15m", "1h", "4h"]
 HTF_OF = {"15m": "1h", "1h": "4h", "4h": None}
@@ -87,10 +89,19 @@ RESAMPLE_RULE = {"1h": "60min", "4h": "240min", "1d": "1D"}
 HTF_RULE_FOR_BACKTEST = {"15m": "60min", "1h": "240min"}
 SETUP_SHORT = {"BUY_THE_DIP": "🅰️ DIP", "BREAKOUT": "🅱️ BO", "LIQUIDITY_GRAB": "🅲 LIQ", "WAIT": "⏳ WAIT"}
 VALID_SETUPS = ("BUY_THE_DIP", "BREAKOUT", "LIQUIDITY_GRAB")
+ACTIVE_STATUSES = ["PENDING", "OPEN", "FILLED"]
+TF_DELTA = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "4h": timedelta(hours=4)}
 
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def closed_candles(df, tf):
+    """Buang candle yang masih berjalan (Time = waktu buka, UTC)."""
+    if df is None or df.empty:
+        return df
+    return df[df["Time"] + TF_DELTA[tf] <= utcnow()].reset_index(drop=True)
 
 
 def get_secret(name, default=""):
@@ -190,23 +201,30 @@ def save_signal(row):
         return False
 
 
-def already_alerted(symbol, setup_type, minutes):
-    """Cooldown persisten: cek session + database."""
-    key = (symbol, setup_type)
-    last = st.session_state.alert_times.get(key)
-    if last and (utcnow() - last).total_seconds() < minutes * 60:
+def already_alerted(symbol, tf, setup_type, minutes):
+    """True jika masih ada sinyal aktif, masih cooldown, atau sudah disinyalkan pada candle ini."""
+    now = utcnow()
+    # Awal candle yang sedang berjalan: satu sinyal per candle yang close.
+    sec = int(TF_DELTA[tf].total_seconds())
+    epoch = int((now - datetime(1970, 1, 1)).total_seconds())
+    candle_open = datetime(1970, 1, 1) + timedelta(seconds=epoch - epoch % sec)
+    cutoff = min(now - timedelta(minutes=minutes), candle_open)
+    last = st.session_state.alert_times.get((symbol, tf, setup_type))
+    if last and last >= cutoff:
         return True
     sb = get_supabase()
     if sb is None:
         return False
     try:
-        cutoff = (utcnow() - timedelta(minutes=minutes)).isoformat()
-        res = (sb.table("signal_history").select("id").eq("symbol", symbol)
-               .eq("setup_type", setup_type).gte("timestamp", cutoff).limit(1).execute())
-        return len(res.data) > 0
+        def query():
+            return (sb.table("signal_history").select("id").eq("symbol", symbol)
+                    .eq("timeframe", tf).eq("setup_type", setup_type))
+        if query().in_("status", ACTIVE_STATUSES).limit(1).execute().data:
+            return True
+        return bool(query().gte("timestamp", cutoff.isoformat()).limit(1).execute().data)
     except Exception as e:
         log.warning("already_alerted: %s", e)
-        return False
+        return True  # tidak bisa memastikan -> jangan buat duplikat
 
 
 def get_active_signals():
@@ -563,9 +581,9 @@ def analyze_macd_stoch(df, timeframe=""):
     adx = ADX(df)
 
     price = float(close.iloc[-1])
-    # RVOL pakai candle yang sudah close (candle terakhir masih berjalan)
-    vol_ma = float(df["Volume"].iloc[-22:-2].mean())
-    vol_ratio = float(df["Volume"].iloc[-2]) / vol_ma if vol_ma > 0 else 1.0
+    # df hanya berisi candle yang sudah close
+    vol_ma = float(df["Volume"].iloc[-21:-1].mean())
+    vol_ratio = float(df["Volume"].iloc[-1]) / vol_ma if vol_ma > 0 else 1.0
 
     g = lambda s, i=-1: float(s.iloc[i])
     dif, dea, h0, h1 = g(macd_l), g(macd_s), g(hist), g(hist, -2)
@@ -622,7 +640,8 @@ def _targets(entry, risk, cands):
     return tps
 
 
-def generate_trade_plan(df, symbol, tf, balance=1000.0, risk_pct=2.0, cfg=None, htf_ok=True, analysis=None):
+def generate_trade_plan(df, symbol, tf, balance=1000.0, risk_pct=2.0, cfg=None, htf_ok=True, analysis=None,
+                        current_price=None):
     cfg = {**DEFAULT_CFG, **(cfg or {})}
     if df is None or len(df) < 60:
         return None
@@ -746,7 +765,7 @@ def generate_trade_plan(df, symbol, tf, balance=1000.0, risk_pct=2.0, cfg=None, 
 
     invalidations = [f"❌ Batal jika candle {tf} close < {sl:.6f}",
                      f"❌ Batal jika MACD death cross di {tf}",
-                     "❌ Batal jika entry belum terisi dalam ±8 candle"]
+                     f"❌ Batal jika entry belum terisi dalam {cfg['fill_window']} candle"]
 
     # ---- skenario alternatif ----
     alts = []
@@ -766,7 +785,16 @@ def generate_trade_plan(df, symbol, tf, balance=1000.0, risk_pct=2.0, cfg=None, 
 
     max_loss = balance * risk_pct / 100
     units = max_loss / (entry - sl)
-    order_type = "MARKET" if abs(entry - price) / price < 0.002 else ("LIMIT" if entry < price else "STOP")
+    # Indikator dari candle close; jenis order dari harga sekarang.
+    now_price = current_price or price
+    if current_price and not sl < current_price < tp1:
+        return wait("Harga sekarang sudah lewat SL/TP1")
+    if abs(entry - now_price) / now_price < 0.002:
+        order_type = "MARKET"
+    elif entry < now_price:
+        order_type = "LIMIT"
+    else:
+        order_type = "STOP" if setup == "BREAKOUT" else "MARKET"
     signal_type = "STRONG BUY" if conf_i >= 4 else ("BUY" if conf_i >= 3 else "WEAK BUY")
 
     return {
@@ -789,21 +817,23 @@ def is_valid_plan(plan, cfg):
 # =========================================================
 def analyze_mtf(symbol, cfg, balance, risk_pct):
     def _run():
-        data = {}
+        data, now_px = {}, {}
         for tf in TIMEFRAMES:
-            df = get_data(symbol, tf, 500)
+            raw = get_data(symbol, tf, 500)
+            df = closed_candles(raw, tf)
             if df is None or len(df) < 80:
                 continue
             a = analyze_macd_stoch(df, tf)
             if a:
                 data[tf] = (df, a)
+                now_px[tf] = float(raw["Close"].iloc[-1])
         if not data:
             return None
         results = {}
         for tf, (df, a) in data.items():
             h = HTF_OF.get(tf)
             htf_ok = True if (h is None or h not in data) else bool(data[h][1]["ema_bull"])
-            plan = generate_trade_plan(df, symbol, tf, balance, risk_pct, cfg, htf_ok, a)
+            plan = generate_trade_plan(df, symbol, tf, balance, risk_pct, cfg, htf_ok, a, now_px[tf])
             if plan:
                 results[tf] = {"plan": plan, "analysis": a}
         if not results:
@@ -897,7 +927,8 @@ def fmt_pf(pf):
 # =========================================================
 # BACKTEST
 # =========================================================
-def backtest_trade_plan(df, symbol, tf, cfg, horizon=24, fill_window=8, step=2, min_conf=3):
+def backtest_trade_plan(df, symbol, tf, cfg, step=2, min_conf=3):
+    horizon, fill_window = cfg["max_hold"], cfg["fill_window"]
     if df is None or len(df) < 300:
         return pd.DataFrame(), {}
     rows, i, n = [], 150, len(df)
@@ -915,7 +946,7 @@ def backtest_trade_plan(df, symbol, tf, cfg, horizon=24, fill_window=8, step=2, 
             log.warning("bt plan: %s", e)
             plan = None
         if plan and plan["setup_type"] in VALID_SETUPS and plan["confidence"] >= min_conf and plan["rr"] >= cfg["min_rr"]:
-            fut = df.iloc[i + 1:i + 1 + fill_window + horizon]
+            fut = df.iloc[i + 1:i + 2 + fill_window + horizon]
             if len(fut) < 2:
                 break
             sim = simulate_trade(fut, plan["entry"], plan["stop_loss"], plan["tp1"], plan["tp2"],
@@ -941,84 +972,17 @@ def backtest_trade_plan(df, symbol, tf, cfg, horizon=24, fill_window=8, step=2, 
 # =========================================================
 # TRACKER (paper trading) — update status sinyal aktif
 # =========================================================
-def _paper_simulation(candles, row):
-    """Long-only paper execution. SL wins ties when TP and SL touch in one candle."""
-    entry, sl = float(row["entry"]), float(row["sl"])
-    tp1, tp2 = float(row["tp1"]), float(row["tp2"])
-    order = str(row.get("order_type") or "LIMIT").upper()
-    risk = entry - sl
-    if risk <= 0 or candles is None or candles.empty:
-        return {"status": "PENDING", "r": 0.0, "filled": False, "tp1_hit": False}
-    cost_r = entry * DEFAULT_CFG["fee_pct"] / 100 / risk
-    filled, tp1_hit, realized_r = False, False, 0.0
-    fill_time = None
-    fill_index = None
-    max_pending_bars, max_hold_bars = 192, 672
-    for bar_index, bar in enumerate(candles.itertuples(index=False)):
-        high, low, close = float(bar.High), float(bar.Low), float(bar.Close)
-        if not filled:
-            if order == "STOP":
-                touched = high >= entry
-            elif order == "MARKET":
-                touched = True
-            else:
-                touched = low <= entry
-            if not touched:
-                if bar_index + 1 >= max_pending_bars:
-                    return {"status": "EXPIRED", "r": 0.0, "filled": False, "tp1_hit": False}
-                continue
-            filled, fill_time, fill_index = True, bar.Time, bar_index
-            # Conservative same-candle handling after entry.
-            if low <= sl:
-                return {"status": "LOSS", "r": -1.0 - cost_r, "filled": True,
-                        "tp1_hit": False, "entry_filled_at": str(fill_time)}
-            if high >= tp1:
-                tp1_hit = True
-                realized_r = 0.5 * ((tp1 - entry) / risk)
-                if low <= entry:
-                    return {"status": "WIN", "r": realized_r - cost_r, "filled": True,
-                            "tp1_hit": True, "entry_filled_at": str(fill_time)}
-                if high >= tp2:
-                    return {"status": "WIN", "r": realized_r + 0.5 * ((tp2-entry)/risk) - cost_r,
-                            "filled": True, "tp1_hit": True, "entry_filled_at": str(fill_time)}
-            continue
-        if fill_index is not None and bar_index - fill_index >= max_hold_bars:
-            last_close = close
-            mtm = (last_close - entry) / risk
-            r_now = realized_r + (0.5 if tp1_hit else 1.0) * mtm - cost_r
-            return {"status": "TIMEOUT", "r": r_now, "filled": True,
-                    "tp1_hit": tp1_hit, "entry_filled_at": str(fill_time)}
-        if not tp1_hit:
-            if low <= sl:
-                return {"status": "LOSS", "r": -1.0 - cost_r, "filled": True,
-                        "tp1_hit": False, "entry_filled_at": str(fill_time)}
-            if high >= tp1:
-                tp1_hit = True
-                realized_r = 0.5 * ((tp1 - entry) / risk)
-                if low <= entry:
-                    return {"status": "WIN", "r": realized_r - cost_r, "filled": True,
-                            "tp1_hit": True, "entry_filled_at": str(fill_time)}
-                if high >= tp2:
-                    return {"status": "WIN", "r": realized_r + 0.5 * ((tp2-entry)/risk) - cost_r,
-                            "filled": True, "tp1_hit": True, "entry_filled_at": str(fill_time)}
-        else:
-            # After TP1, stop is moved to breakeven; conservative stop-first tie handling.
-            if low <= entry:
-                return {"status": "WIN", "r": realized_r - cost_r, "filled": True,
-                        "tp1_hit": True, "entry_filled_at": str(fill_time)}
-            if high >= tp2:
-                return {"status": "WIN", "r": realized_r + 0.5 * ((tp2-entry)/risk) - cost_r,
-                        "filled": True, "tp1_hit": True, "entry_filled_at": str(fill_time)}
-    if not filled:
-        return {"status": "PENDING", "r": 0.0, "filled": False, "tp1_hit": False}
-    last_close = float(candles["Close"].iloc[-1])
-    mtm = (last_close - entry) / risk
-    r_now = realized_r + (0.5 if tp1_hit else 1.0) * mtm - cost_r
-    return {"status": "FILLED" if not tp1_hit else "FILLED", "r": r_now,
-            "filled": True, "tp1_hit": tp1_hit, "entry_filled_at": str(fill_time)}
+def _paper_simulation(candles, row, cfg):
+    """Paper trading memakai mesin yang sama dengan backtest (simulate_trade)."""
+    sim = simulate_trade(candles, float(row["entry"]), float(row["sl"]), float(row["tp1"]), float(row["tp2"]),
+                         cfg["fill_window"], cfg["max_hold"], cfg["fee_pct"],
+                         order_type=row.get("order_type") or "LIMIT")
+    names = {"NOT_FILLED": "EXPIRED", "RUNNING": "FILLED", "INVALID": "PENDING"}
+    sim["status"] = names.get(sim["status"], sim["status"])
+    return sim
 
 
-def update_active_signals(send_tg=False):
+def update_active_signals(send_tg=False, cfg=DEFAULT_CFG):
     """Update active signals independently from scanner; replay complete candle history idempotently."""
     changed = 0
     for row in get_active_signals():
@@ -1032,10 +996,11 @@ def update_active_signals(send_tg=False):
             df = get_historical_data(row["symbol"], tf, days)
             if df is None or df.empty:
                 continue
+            df = closed_candles(df, tf)
             fut = df[df["Time"] > ts].copy()
             if fut.empty:
                 continue
-            sim = _paper_simulation(fut, row)
+            sim = _paper_simulation(fut, row, cfg)
             new_status = sim["status"]
             old_status = row.get("status")
             fields = {}
@@ -1062,12 +1027,12 @@ def process_alerts(results, cfg, send_tg):
         bp = res.get("best_plan") if res else None
         if not bp or not is_valid_plan(bp, cfg):
             continue
-        if already_alerted(sym, bp["setup_type"], cfg["cooldown_min"]):
+        if already_alerted(sym, bp["timeframe"], bp["setup_type"], cfg["cooldown_min"]):
             continue
         if not save_signal(plan_to_row(bp)):
             log.warning("Signal %s %s tidak tersimpan; alert dilewati", sym, bp["setup_type"])
             continue
-        st.session_state.alert_times[(sym, bp["setup_type"])] = utcnow()
+        st.session_state.alert_times[(sym, bp["timeframe"], bp["setup_type"])] = utcnow()
         if send_tg:
             ok, err = send_telegram(format_plan_for_telegram(bp))
             if not ok:
@@ -1218,7 +1183,9 @@ def render_trade_plan(plan, symbol, tf):
         ok, err = send_telegram(format_plan_for_telegram(plan))
         st.success("✅ Terkirim") if ok else st.error(f"❌ {err}")
     if b2.button("📝 Lacak sebagai paper trade", width="stretch", key="btn_track"):
-        if save_signal(plan_to_row(plan, source="manual")):
+        if already_alerted(symbol, tf, plan["setup_type"], 0):
+            st.warning("Sinyal ini sudah dilacak / sudah pernah dibuat pada candle ini")
+        elif save_signal(plan_to_row(plan, source="manual")):
             st.success("✅ Disimpan & akan dilacak otomatis")
         else:
             st.error("❌ Gagal simpan (cek Supabase)")
@@ -1277,6 +1244,9 @@ with st.sidebar:
     cfg["fee_pct"] = st.number_input("Fee+slippage round-trip (%)", 0.0, 2.0, DEFAULT_CFG["fee_pct"], 0.05)
     cfg["cooldown_min"] = st.slider("Cooldown alert (menit)", 5, 240, DEFAULT_CFG["cooldown_min"], 5)
 
+    cfg["fill_window"] = st.slider("Validitas order (candle)", 2, 30, DEFAULT_CFG["fill_window"])
+    cfg["max_hold"] = st.slider("Max hold (candle)", 5, 100, DEFAULT_CFG["max_hold"])
+
     st.divider()
     st.subheader("🔄 Scanner")
     auto_on = st.toggle("Auto scan & refresh", value=False)
@@ -1306,7 +1276,7 @@ tab0, tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
 # Tracker is deliberately independent from scanner execution.
 if db_ok():
     try:
-        n_tracker_updates = update_active_signals(send_tg)
+        n_tracker_updates = update_active_signals(send_tg, cfg)
         if n_tracker_updates:
             st.toast(f"📌 {n_tracker_updates} paper trade diperbarui")
     except Exception as tracker_error:
@@ -1429,11 +1399,13 @@ with tab2:
     show_plan = t4.toggle("🎯 Plan", True, key="tog_plan")
 
     if chart_coin:
-        df = get_data(chart_coin, chart_tf, 500)
+        raw_df = get_data(chart_coin, chart_tf, 500)
+        df = closed_candles(raw_df, chart_tf)
         if df is not None and len(df) >= 80:
             mtf = analyze_mtf(chart_coin, cfg, account_balance, risk_pct)
             tfres = mtf["timeframes"].get(chart_tf) if mtf else None
-            plan = tfres["plan"] if tfres else generate_trade_plan(df, chart_coin, chart_tf, account_balance, risk_pct, cfg)
+            plan = tfres["plan"] if tfres else generate_trade_plan(df, chart_coin, chart_tf, account_balance, risk_pct, cfg,
+                                                             current_price=float(raw_df["Close"].iloc[-1]))
             result = tfres["analysis"] if tfres else analyze_macd_stoch(df, chart_tf)
 
             fig = create_chart(df, chart_coin, chart_tf, plan, show_fib, show_liq, show_sr, show_plan)
@@ -1495,19 +1467,18 @@ with tab4:
     bt_coin = q[0].selectbox("Coin", st.session_state.watchlist, key="bt_coin")
     bt_tf = q[1].selectbox("Timeframe", ["15m", "1h", "4h"], index=1, key="bt_tf")
     bt_conf = q[2].slider("Min Confidence", 1, 5, 3, key="bt_conf")
+    st.caption(f"Validitas order {cfg['fill_window']} candle · max hold {cfg['max_hold']} candle (atur di sidebar)")
     q = st.columns(4)
-    bt_hold = q[0].slider("Max hold (candle)", 5, 100, 24)
-    bt_fill = q[1].slider("Validitas order (candle)", 2, 30, 8)
     bt_step = q[2].slider("Step scan (candle)", 1, 6, 2)
     run_bt = q[3].button("▶️ Run Backtest", width="stretch")
 
     if run_bt:
         with st.spinner("Running backtest (±1000 candle)..."):
-            df_bt = get_data(bt_coin, bt_tf, 1000)
+            df_bt = closed_candles(get_data(bt_coin, bt_tf, 1000), bt_tf)
             if df_bt is None or len(df_bt) < 300:
                 st.error("Data tidak cukup.")
             else:
-                bt, s = backtest_trade_plan(df_bt, bt_coin, bt_tf, cfg, bt_hold, bt_fill, bt_step, bt_conf)
+                bt, s = backtest_trade_plan(df_bt, bt_coin, bt_tf, cfg, bt_step, bt_conf)
                 if bt.empty or not s:
                     st.warning("Tidak ada sinyal yang terisi pada sampel ini.")
                 else:
@@ -1536,7 +1507,7 @@ with tab5:
     st.subheader("📋 Paper Trading Monitor")
     st.caption("PENDING = entry belum tersentuh · FILLED = posisi sudah aktif · WIN/LOSS/TIMEOUT = selesai.")
     if st.button("🔄 Update tracker sekarang", key="manual_tracker"):
-        count = update_active_signals(send_tg)
+        count = update_active_signals(send_tg, cfg)
         st.success(f"Tracker selesai. {count} record diperbarui.")
     active_now = get_active_signals()
     if active_now:
