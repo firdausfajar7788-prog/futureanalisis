@@ -98,7 +98,7 @@ def utcnow():
 
 
 ZONES = {"WIB": 7, "WITA": 8, "WIT": 9}
-TZ_NAME = "WITA"  # diganti lewat sidebar; data & database tetap UTC
+TZ_NAME = "WIB"  # diganti lewat sidebar; data & database tetap UTC
 
 
 def local_now():
