@@ -97,6 +97,24 @@ def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+ZONES = {"WIB": 7, "WITA": 8, "WIT": 9}
+TZ_NAME = "WITA"  # diganti lewat sidebar; data & database tetap UTC
+
+
+def local_now():
+    return utcnow() + timedelta(hours=ZONES[TZ_NAME])
+
+
+def localize(df, *cols):
+    """Salinan df dengan kolom waktu UTC diubah ke zona pilihan (hanya untuk tampilan)."""
+    out = df.copy()
+    for c in cols:
+        if c in out.columns:
+            t = pd.to_datetime(out[c], utc=True, format="ISO8601", errors="coerce")
+            out[c] = t.dt.tz_localize(None) + pd.Timedelta(hours=ZONES[TZ_NAME])
+    return out
+
+
 def closed_candles(df, tf):
     """Buang candle yang masih berjalan (Time = waktu buka, UTC)."""
     if df is None or df.empty:
@@ -328,7 +346,7 @@ def format_plan_for_telegram(plan):
     t += "⚠️ <b>INVALIDASI</b>\n" + "\n".join(esc(i) for i in plan["invalidations"][:3]) + "\n\n"
     for alt in plan.get("alternatives", [])[:2]:
         t += f"• {esc(alt['name'])}: entry {alt['entry']:.6f} · SL {alt['sl']:.6f} · TP {alt['tp']:.6f}\n"
-    t += f"\n🕐 {utcnow().strftime('%Y-%m-%d %H:%M')} UTC\n<i>Bukan saran finansial.</i>"
+    t += f"\n🕐 {local_now().strftime('%Y-%m-%d %H:%M')} {TZ_NAME}\n<i>Bukan saran finansial.</i>"
     return t
 
 
@@ -1133,7 +1151,7 @@ def render_trade_plan(plan, symbol, tf):
     st.markdown(f"""
     <div class="plan-card">
       <div class="plan-header">🎯 AUTO TRADE PLAN — {symbol} · {tf}</div>
-      <div style="color:#64748b;font-size:13px;margin-bottom:12px;">Generated: {utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC</div>
+      <div style="color:#64748b;font-size:13px;margin-bottom:12px;">Generated: {local_now().strftime('%Y-%m-%d %H:%M:%S')} {TZ_NAME}</div>
       <span class="setup-badge {plan['setup_class']}">{plan['setup_label']}</span>
       <span class="plan-confidence" style="margin-left:10px;">{'⭐' * plan['confidence']} ({plan['confidence']}/5)</span>
     </div>""", unsafe_allow_html=True)
@@ -1191,7 +1209,7 @@ def render_trade_plan(plan, symbol, tf):
             st.error("❌ Gagal simpan (cek Supabase)")
     txt = re.sub(r"</?[bi]>", "", format_plan_for_telegram(plan))
     b3.download_button("📋 Download TXT", txt, mime="text/plain", width="stretch",
-                       file_name=f"plan_{symbol}_{tf}_{utcnow().strftime('%Y%m%d_%H%M')}.txt")
+                       file_name=f"plan_{symbol}_{tf}_{local_now().strftime('%Y%m%d_%H%M')}.txt")
 
 
 # =========================================================
@@ -1211,6 +1229,8 @@ st.caption("Multi TF + MACD + StochRSI + Fibonacci + Liquidity + Auto Trade Plan
 with st.sidebar:
     st.header("⚙️ Settings")
     st.success("☁️ Supabase terhubung") if db_ok() else st.warning("⚠️ Supabase tidak terhubung — mode tanpa database")
+
+    TZ_NAME = st.selectbox("🕐 Zona waktu", list(ZONES), index=list(ZONES).index("WITA"))
 
     st.subheader("📋 Watchlist")
     ca, cb = st.columns([3, 1])
@@ -1259,7 +1279,7 @@ with st.sidebar:
     send_tg = st.toggle("Kirim alert otomatis", value=True)
     if st.button("🚀 Test Telegram", width="stretch"):
         ok, err = send_telegram("🤖 <b>Crypto Signal Pro</b>\n✅ Koneksi berhasil!\n"
-                                f"🕐 {utcnow().strftime('%Y-%m-%d %H:%M:%S')} UTC")
+                                f"🕐 {local_now().strftime('%Y-%m-%d %H:%M:%S')} {TZ_NAME}")
         st.success("✅ Test terkirim!") if ok else st.error(f"❌ {err}")
 
 if auto_on or paper_auto:
@@ -1325,7 +1345,7 @@ with tab0:
         st.warning("Supabase belum tersambung. Signal history dan paper trading tidak akan tersimpan persisten.")
     if all_rows:
         st.markdown("**Aktivitas terbaru**")
-        st.dataframe(pd.DataFrame(all_rows[:10]).drop(columns=["id"], errors="ignore"),
+        st.dataframe(localize(pd.DataFrame(all_rows[:10]), "timestamp", "closed_at").drop(columns=["id"], errors="ignore"),
                      width="stretch", hide_index=True)
 
 
@@ -1347,7 +1367,7 @@ with tab1:
 
     results = {k: v for k, v in st.session_state.scan_results.items() if v}
     if results:
-        st.caption(f"Terakhir scan: {datetime.fromtimestamp(st.session_state.scan_ts).strftime('%H:%M:%S')}")
+        st.caption(f"Terakhir scan: {datetime.fromtimestamp(st.session_state.scan_ts, timezone(timedelta(hours=ZONES[TZ_NAME]))).strftime('%H:%M:%S')} {TZ_NAME}")
         table = []
         for sym, res in results.items():
             bp = res["best_plan"]
@@ -1375,7 +1395,8 @@ with tab1:
         for s in sorted(active, key=lambda x: x["timestamp"], reverse=True):
             d15 = get_data(s["symbol"], "15m", 100)
             cur = float(d15["Close"].iloc[-1]) if d15 is not None else None
-            rows.append({"Waktu (UTC)": str(s["timestamp"])[:16].replace("T", " "), "Coin": s["symbol"],
+            rows.append({f"Waktu ({TZ_NAME})": (pd.to_datetime(s["timestamp"], utc=True)
+                                               + pd.Timedelta(hours=ZONES[TZ_NAME])).strftime("%Y-%m-%d %H:%M"), "Coin": s["symbol"],
                          "TF": s.get("timeframe"), "Setup": s.get("signal"), "Status": s.get("status"),
                          "Order": s.get("order_type"),
                          "Current": format_price(cur), "Entry": format_price(s["entry"]),
@@ -1408,7 +1429,7 @@ with tab2:
                                                              current_price=float(raw_df["Close"].iloc[-1]))
             result = tfres["analysis"] if tfres else analyze_macd_stoch(df, chart_tf)
 
-            fig = create_chart(df, chart_coin, chart_tf, plan, show_fib, show_liq, show_sr, show_plan)
+            fig = create_chart(localize(df, "Time"), chart_coin, chart_tf, plan, show_fib, show_liq, show_sr, show_plan)
             if fig:
                 st.plotly_chart(fig, width="stretch")
             if result:
@@ -1447,12 +1468,12 @@ with tab3:
         expected = {"15m": 96, "1h": 24, "4h": 6}[meta[1]] * meta[2]
         st.columns(4)[0].metric("Jumlah candle", f"{len(hdf):,}")
         st.columns(4)[1].metric("Target teoritis", f"{expected:,}")
-        st.columns(4)[2].metric("Mulai", str(hdf["Time"].iloc[0]))
-        st.columns(4)[3].metric("Akhir", str(hdf["Time"].iloc[-1]))
+        st.columns(4)[2].metric("Mulai", str(localize(hdf, "Time")["Time"].iloc[0]))
+        st.columns(4)[3].metric("Akhir", str(localize(hdf, "Time")["Time"].iloc[-1]))
         coverage = min(100.0, len(hdf) / expected * 100) if expected else 0
         st.progress(coverage / 100, text=f"Coverage estimasi: {coverage:.1f}%")
-        st.dataframe(hdf.tail(500), width="stretch", hide_index=True)
-        st.download_button("Download OHLCV CSV", hdf.to_csv(index=False),
+        st.dataframe(localize(hdf.tail(500), "Time"), width="stretch", hide_index=True)
+        st.download_button("Download OHLCV CSV", localize(hdf, "Time").to_csv(index=False),
                            file_name=f"{meta[0]}_{meta[1]}_{meta[2]}d.csv", mime="text/csv")
     elif hd_load:
         st.error("Data historis tidak berhasil diambil. Periksa simbol, koneksi, atau Binance API.")
@@ -1498,7 +1519,7 @@ with tab4:
                           .rename(columns={"count": "Trades", "mean": "Avg R", "sum": "Total R"}).round(2))
                     st.markdown("**Per setup**")
                     st.dataframe(by, width="stretch")
-                    st.dataframe(bt.sort_values("Date", ascending=False), width="stretch", hide_index=True)
+                    st.dataframe(localize(bt, "Date").sort_values("Date", ascending=False), width="stretch", hide_index=True)
                     if s["n"] < 30:
                         st.warning("⚠️ Sampel < 30 trade — hasil belum signifikan secara statistik.")
 
@@ -1519,7 +1540,7 @@ with tab5:
                           "Order": item.get("order_type"), "Entry": item.get("entry"),
                           "SL": item.get("sl"), "TP1": item.get("tp1"), "TP2": item.get("tp2"),
                           "TP3": item.get("tp3")})
-        st.dataframe(pd.DataFrame(table), width="stretch", hide_index=True)
+        st.dataframe(localize(pd.DataFrame(table), "Timestamp"), width="stretch", hide_index=True)
     else:
         st.info("Tidak ada paper trade aktif.")
     st.divider()
@@ -1535,10 +1556,10 @@ with tab6:
     st.subheader("📜 Trade History & Signal Log")
     hist = get_signal_history(300)
     if hist:
-        dfh = pd.DataFrame(hist).drop(columns=["id"], errors="ignore")
+        dfh = localize(pd.DataFrame(hist), "timestamp", "closed_at").drop(columns=["id"], errors="ignore")
         st.dataframe(dfh, width="stretch", hide_index=True)
         st.download_button("📥 Download CSV", dfh.to_csv(index=False), mime="text/csv",
-                           file_name=f"history_{utcnow().strftime('%Y%m%d')}.csv")
+                           file_name=f"history_{local_now().strftime('%Y%m%d')}.csv")
     else:
         st.info("Belum ada sinyal (atau database belum terhubung).")
 
