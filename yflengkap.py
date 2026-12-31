@@ -1230,7 +1230,7 @@ with st.sidebar:
     st.header("⚙️ Settings")
     st.success("☁️ Supabase terhubung") if db_ok() else st.warning("⚠️ Supabase tidak terhubung — mode tanpa database")
 
-    TZ_NAME = st.selectbox("🕐 Zona waktu", list(ZONES), index=list(ZONES).index("WITA"))
+    TZ_NAME = st.selectbox("🕐 Zona waktu", list(ZONES), index=list(ZONES).index("WIB"))
 
     st.subheader("📋 Watchlist")
     ca, cb = st.columns([3, 1])
